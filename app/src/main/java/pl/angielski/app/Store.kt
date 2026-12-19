@@ -14,7 +14,10 @@ class Store(context: Context) {
         set(v) = p.edit().putString("apiKey", v.trim()).apply()
 
     var model: String
-        get() = p.getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL
+        get() {
+            val m = p.getString("model", DEFAULT_MODEL) ?: DEFAULT_MODEL
+            return if (m.isBlank() || m in OLD_MODELS) DEFAULT_MODEL else m
+        }
         set(v) = p.edit().putString("model", v.trim().ifEmpty { DEFAULT_MODEL }).apply()
 
     var level: String
@@ -104,7 +107,8 @@ class Store(context: Context) {
     }
 
     companion object {
-        const val DEFAULT_MODEL = "gemini-2.5-flash"
+        const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
+        val OLD_MODELS = setOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash")
         val LEVELS = listOf("A2", "B1", "B2", "C1")
     }
 }
