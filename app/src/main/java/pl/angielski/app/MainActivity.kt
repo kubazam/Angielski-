@@ -2,10 +2,11 @@ package pl.angielski.app
 
 import android.Manifest
 import android.app.Activity
-import android.content.pm.PackageManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -34,10 +35,10 @@ class MainActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
 
     // ---- stan rozmowy ----
-    private var mode = ""                       // "placement", "lesson", "review"
+    private var mode = ""                       // "placement", "phrases", "lesson", "review"
     private var turns = mutableListOf<Gemini.Turn>()
     private var busy = false
-    private var awaitingRepeat: String? = null  // zdanie, które trzeba powtórzyć poprawnie
+    private var awaitingRepeat: String? = null  // zdanie, które trzeba powtórzyć dokładnie
     private var repeatTries = 0
     private var pendingReply: String? = null    // odpowiedź AI pokazywana po poprawnym powtórzeniu
     private var userTurns = 0
@@ -47,6 +48,9 @@ class MainActivity : Activity() {
     private var startTime = 0L
     private var reviewItems = listOf<JSONObject>()
     private var reviewIndex = 0
+    private var phrases = listOf<Pair<String, String>>()
+    private var phraseIndex = 0
+    private var opening = ""
     private var onHome = true
 
     // ---- widoki czatu ----
@@ -57,9 +61,11 @@ class MainActivity : Activity() {
     private var endButton: Button? = null
     private var micButton: Button? = null
 
+    private val ink = Color.rgb(20, 20, 20)
     private val accent = Color.rgb(37, 99, 235)
     private val red = Color.rgb(220, 38, 38)
     private val green = Color.rgb(22, 163, 74)
+    private val gray = Color.rgb(110, 110, 110)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -67,7 +73,7 @@ class MainActivity : Activity() {
         tts = TextToSpeech(this) { s ->
             if (s == TextToSpeech.SUCCESS) {
                 tts?.setLanguage(Locale.US)
-                tts?.setSpeechRate(0.95f)
+                tts?.setSpeechRate(0.9f)
             }
         }
         if (store.apiKey.isEmpty()) showSettings(firstRun = true)
@@ -98,7 +104,7 @@ class MainActivity : Activity() {
         setBackgroundColor(Color.WHITE)
     }
 
-    private fun text(s: String, size: Float = 17f, bold: Boolean = false, color: Int = Color.rgb(20, 20, 20)) =
+    private fun text(s: String, size: Float = 17f, bold: Boolean = false, color: Int = ink) =
         TextView(this).apply {
             text = s
             textSize = size
@@ -124,6 +130,33 @@ class MainActivity : Activity() {
         if (number) inputType = InputType.TYPE_CLASS_NUMBER
     }
 
+    /** Dymek z tekstem; z 🔊 można go kliknąć i odsłuchać (także później, po przewinięciu w górę). */
+    private fun bubble(s: String, color: Int, bold: Boolean, right: Boolean, say: String?, onTap: (() -> Unit)?): TextView {
+        val tv = text(if (say != null) "🔊  $s" else s, 17f, bold, color)
+        tv.setPadding(dp(12), dp(9), dp(12), dp(9))
+        val bg = GradientDrawable().apply {
+            cornerRadius = dp(14).toFloat()
+            setColor(when {
+                right -> Color.rgb(232, 240, 254)
+                say != null || onTap != null -> Color.rgb(243, 244, 246)
+                else -> Color.WHITE
+            })
+        }
+        tv.background = bg
+        val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        lp.topMargin = dp(6)
+        lp.gravity = if (right) Gravity.END else Gravity.START
+        tv.layoutParams = lp
+        if (say != null || onTap != null) {
+            tv.isClickable = true
+            tv.setOnClickListener {
+                if (say != null) speak(say)
+                onTap?.invoke()
+            }
+        }
+        return tv
+    }
+
     private fun showScrollable(content: LinearLayout) {
         setContentView(ScrollView(this).apply {
             setBackgroundColor(Color.WHITE)
@@ -134,6 +167,7 @@ class MainActivity : Activity() {
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
 
     private fun speak(s: String) {
+        if (listening) return
         tts?.speak(s, TextToSpeech.QUEUE_FLUSH, null, "u")
     }
 
@@ -157,19 +191,20 @@ class MainActivity : Activity() {
     // ================= ekran główny =================
 
     private fun showHome() {
-        listening = false
-        try { recognizer?.cancel() } catch (e: Exception) { }
+        stopAllListening()
         onHome = true
         mode = ""
         ui.removeCallbacksAndMessages(null)
+        tts?.stop()
         val p = page()
         p.addView(text("Angielski", 30f, true))
         p.addView(text("Poziom: ${store.level}", 18f))
         p.addView(text("Seria: ${store.currentStreak()} dni z rzędu 🔥", 18f))
-        p.addView(text("Dzisiejszy temat:", 16f, color = Color.GRAY))
+        p.addView(text("Dzisiejszy temat:", 16f, color = gray))
         p.addView(text(Topics.today(), 20f, true))
         if (store.lessonDoneToday()) p.addView(text("✓ Dzisiejsza lekcja zrobiona", 17f, color = green))
         p.addView(button(if (store.lessonDoneToday()) "Jeszcze jedna lekcja" else "Zacznij lekcję") { startDay() })
+        p.addView(button("Moje poprawki") { showCorrections() })
         p.addView(button("Ustawienia") { showSettings(false) })
         showScrollable(p)
 
@@ -178,6 +213,28 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 5)
         }
         Reminder.schedule(this)
+    }
+
+    /** Wszystkie dawne poprawki – kliknij zdanie, żeby je odsłuchać. */
+    private fun showCorrections() {
+        onHome = false
+        val p = page()
+        p.addView(Button(this).apply { text = "← Wróć"; isAllCaps = false; setOnClickListener { showHome() } })
+        p.addView(text("Moje poprawki", 26f, true))
+        val all = store.corrections().reversed()
+        if (all.isEmpty()) p.addView(text("Na razie nie ma poprawek.", 17f, color = gray))
+        p.addView(text("Kliknij zdanie z 🔊, żeby je odsłuchać.", 15f, color = gray))
+        var lastDate = ""
+        for (c in all) {
+            val d = c.optString("date")
+            if (d != lastDate) { p.addView(text(d, 15f, true, gray)); lastDate = d }
+            p.addView(text("✗ ${c.optString("wrong")}", 16f, color = red))
+            val right = c.optString("right")
+            p.addView(bubble("✓ $right", green, true, false, right, null))
+            val why = c.optString("why")
+            if (why.isNotBlank()) p.addView(text(why, 15f, color = Color.DKGRAY))
+        }
+        showScrollable(p)
     }
 
     // ================= ustawienia =================
@@ -192,10 +249,10 @@ class MainActivity : Activity() {
         ))
         val key = field("Klucz API Gemini", store.apiKey)
         p.addView(key)
-        p.addView(text("Model (zostaw domyślny)", 14f, color = Color.GRAY))
+        p.addView(text("Model (zostaw domyślny)", 14f, color = gray))
         val model = field(Store.DEFAULT_MODEL, store.model)
         p.addView(model)
-        p.addView(text("Godzina przypomnienia (0–23)", 14f, color = Color.GRAY))
+        p.addView(text("Godzina przypomnienia (0–23)", 14f, color = gray))
         val hour = field("19", store.reminderHour.toString(), number = true)
         p.addView(hour)
         p.addView(button("Zapisz") {
@@ -218,20 +275,38 @@ class MainActivity : Activity() {
     // ================= ekran rozmowy =================
 
     private fun showChat(title: String) {
+        stopAllListening()
         onHome = false
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.WHITE)
-            setPadding(dp(14), dp(24), dp(14), dp(10))
+            setPadding(dp(12), dp(20), dp(12), dp(10))
         }
-        root.addView(text(title, 19f, true))
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        top.addView(Button(this).apply {
+            text = "←"
+            textSize = 20f
+            setOnClickListener {
+                if (store.level.isEmpty()) showSettings(true) else showHome()
+            }
+        })
+        top.addView(text(title, 18f, true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(dp(8), 0, 0, 0)
+        })
+        root.addView(top)
+        root.addView(text("Kliknij tekst z 🔊, żeby go odsłuchać – także wcześniejsze wiadomości.", 13f, color = gray))
+
         messages = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         scroll = ScrollView(this).apply {
             addView(messages)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         root.addView(scroll)
-        status = text("", 14f, color = Color.GRAY)
+        status = text("", 14f, color = gray)
         root.addView(status)
 
         val row = LinearLayout(this).apply {
@@ -239,7 +314,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         input = EditText(this).apply {
-            hint = "Napisz po angielsku…"
+            hint = "Mów 🎤 albo pisz po angielsku…"
             textSize = 17f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
@@ -254,7 +329,7 @@ class MainActivity : Activity() {
         row.addView(Button(this).apply {
             text = "➤"
             textSize = 20f
-            setOnClickListener { sendInput() }
+            setOnClickListener { if (listening) finishListening() else sendInput() }
         })
         root.addView(row)
 
@@ -267,10 +342,12 @@ class MainActivity : Activity() {
         setContentView(root)
     }
 
-    private fun addMsg(s: String, color: Int = Color.rgb(20, 20, 20), bold: Boolean = false, right: Boolean = false) {
-        val tv = text(s, 17f, bold, color)
-        if (right) tv.gravity = Gravity.END
-        messages?.addView(tv)
+    /** say = tekst do odsłuchania po kliknięciu. Nic nie czyta się samo. */
+    private fun addMsg(
+        s: String, color: Int = ink, bold: Boolean = false, right: Boolean = false,
+        say: String? = null, onTap: (() -> Unit)? = null
+    ) {
+        messages?.addView(bubble(s, color, bold, right, say, onTap))
         scroll?.post { scroll?.fullScroll(View.FOCUS_DOWN) }
     }
 
@@ -296,7 +373,7 @@ class MainActivity : Activity() {
         listening = true
         sendWhenStopped = false
         micButton?.text = "⏹ Gotowe"
-        status?.text = "Słucham… mów spokojnie. Na koniec powiedz „OK” albo kliknij Gotowe."
+        status?.text = "Słucham… mów spokojnie, przerwy nie przeszkadzają. Na koniec powiedz „OK” albo kliknij Gotowe."
         if (recognizer == null) {
             recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply { setRecognitionListener(listener) }
         }
@@ -335,6 +412,13 @@ class MainActivity : Activity() {
         listening = false
         micButton?.text = "🎤"
         if (!busy) status?.text = ""
+    }
+
+    private fun stopAllListening() {
+        listening = false
+        sendWhenStopped = false
+        heard = ""
+        try { recognizer?.cancel() } catch (e: Exception) { }
     }
 
     private fun endsWithOk(t: String): Pair<Boolean, String> {
@@ -398,35 +482,45 @@ class MainActivity : Activity() {
     private fun handleUser(s: String) {
         val target = awaitingRepeat
         if (target != null) {
-            if (Match.similar(s, target)) {
-                addMsg("✓ Dobrze!", green, true)
-                awaitingRepeat = null
-                afterRepeat()
-            } else {
-                repeatTries++
-                if (repeatTries >= 3) {
-                    addMsg("Prawie. Zapamiętaj: $target", red)
-                    awaitingRepeat = null
-                    afterRepeat()
-                } else {
-                    addMsg("Jeszcze raz, powiedz dokładnie:\n$target", red, true)
-                    speak(target)
-                }
-            }
+            checkRepeat(s, target)
             return
         }
         when (mode) {
             "placement" -> placementAnswer(s)
+            "phrases" -> phraseAnswer(s)
             "lesson" -> lessonAnswer(s)
             "review" -> reviewAnswer(s)
+        }
+    }
+
+    /** Ścisłe sprawdzenie: musi być dokładnie to zdanie, słowo w słowo. */
+    private fun checkRepeat(s: String, target: String) {
+        if (Match.same(s, target)) {
+            addMsg("✓ Dobrze!", green, true)
+            awaitingRepeat = null
+            afterRepeat()
+            return
+        }
+        repeatTries++
+        val diff = Match.diff(s, target)
+        addMsg("✗ To nie to samo. $diff", red, true)
+        addMsg("Powiedz dokładnie:\n$target", red, true, say = target)
+        if (repeatTries >= 3) {
+            addMsg("Nie wychodzi? Kliknij tutaj, żeby pominąć i iść dalej.", gray, onTap = {
+                if (awaitingRepeat == target) {
+                    awaitingRepeat = null
+                    afterRepeat()
+                }
+            })
         }
     }
 
     private fun afterRepeat() {
         when (mode) {
             "review" -> nextReview()
+            "phrases" -> nextPhrase()
             "lesson" -> {
-                pendingReply?.let { addMsg(it); speak(it) }
+                pendingReply?.let { addMsg(it, say = it) }
                 pendingReply = null
                 if (minutes() >= 15) endLesson()
             }
@@ -436,7 +530,6 @@ class MainActivity : Activity() {
     private fun askForRepeat(correct: String) {
         awaitingRepeat = correct
         repeatTries = 0
-        speak(correct)
     }
 
     // ================= test poziomu =================
@@ -445,6 +538,7 @@ class MainActivity : Activity() {
         You are a friendly English placement examiner talking to a Polish learner.
         Have a short, natural conversation to estimate the learner's CEFR level.
         Ask exactly one question at a time. Start very simple and make each next question a bit more demanding.
+        The learner's text comes from speech recognition, so ignore recognition glitches.
         Do not correct mistakes. Respond ONLY with JSON: {"reply": "your next question in English"}
     """.trimIndent()
 
@@ -454,11 +548,11 @@ class MainActivity : Activity() {
         placementAnswers = 0
         awaitingRepeat = null
         showChat("Test poziomu")
-        addMsg("Krótka rozmowa (5 pytań), żeby dobrać Twój poziom. Odpowiadaj po angielsku – głosem 🎤 albo pisząc.", Color.GRAY)
+        addMsg("Krótka rozmowa (5 pytań), żeby dobrać Twój poziom. Odpowiadaj po angielsku – głosem 🎤 albo pisząc.", gray)
         background({ Gemini.ask(store.apiKey, store.model, placementSystem, turns) }) { r ->
             val q = r.optString("reply")
             turns.add(Gemini.Turn("model", q))
-            addMsg(q); speak(q)
+            addMsg(q, say = q)
         }
     }
 
@@ -469,7 +563,7 @@ class MainActivity : Activity() {
             background({ Gemini.ask(store.apiKey, store.model, placementSystem, turns) }) { r ->
                 val q = r.optString("reply")
                 turns.add(Gemini.Turn("model", q))
-                addMsg(q); speak(q)
+                addMsg(q, say = q)
             }
         } else {
             val sys = """
@@ -492,7 +586,7 @@ class MainActivity : Activity() {
         if (suggested != null) {
             p.addView(text("Proponuję: $suggested", 22f, true, accent))
             if (!comment.isNullOrBlank()) p.addView(text(comment, 16f))
-            p.addView(text("Możesz przyjąć propozycję albo wybrać inny poziom.", 15f, color = Color.GRAY))
+            p.addView(text("Możesz przyjąć propozycję albo wybrać inny poziom.", 15f, color = gray))
         }
         for (l in Store.LEVELS) {
             p.addView(button(if (l == suggested) "$l (proponowany)" else l) {
@@ -503,7 +597,7 @@ class MainActivity : Activity() {
         showScrollable(p)
     }
 
-    // ================= powtórka + lekcja =================
+    // ================= powtórka =================
 
     private fun startDay() {
         reviewItems = store.reviewItems()
@@ -515,7 +609,7 @@ class MainActivity : Activity() {
         reviewIndex = -1
         awaitingRepeat = null
         showChat("Powtórka poprawek")
-        addMsg("Najpierw szybka powtórka ${reviewItems.size} zdań z ostatniej lekcji.", Color.GRAY)
+        addMsg("Najpierw szybka powtórka ${reviewItems.size} zdań z ostatniej lekcji.", gray)
         nextReview()
     }
 
@@ -534,35 +628,40 @@ class MainActivity : Activity() {
     private fun reviewAnswer(s: String) {
         val item = reviewItems[reviewIndex]
         val right = item.optString("right")
-        if (Match.similar(s, right)) {
+        if (Match.same(s, right)) {
             addMsg("✓ Dobrze!", green, true)
             nextReview()
         } else {
-            addMsg("Poprawnie:\n$right", red, true)
+            addMsg("✗ ${Match.diff(s, right)}", red, true)
+            addMsg("Poprawnie:\n$right", red, true, say = right)
             val why = item.optString("why")
             if (why.isNotBlank()) addMsg(why, Color.DKGRAY)
-            addMsg("Powtórz to zdanie.", Color.GRAY)
+            addMsg("Powtórz to zdanie.", gray)
             askForRepeat(right)
         }
     }
 
+    // ================= lekcja =================
+
     private fun lessonSystem(): String = """
-        You are a patient, friendly English conversation tutor for a Polish learner at CEFR level ${store.level}.
+        You are a patient, friendly but STRICT English conversation tutor for a Polish learner at CEFR level ${store.level}.
         Today's topic: "${Topics.today()}". Keep the conversation natural, practical and everyday.
 
         The learner SPEAKS and their words come from speech recognition, so the text may contain recognition errors:
         wrong homophones, odd or missing words, no punctuation, words split or joined. Before answering, think carefully
         about what the learner most likely MEANT, using the whole conversation as context, and respond to that meaning.
 
-        Then check what they meant for EVERY real language mistake: grammar, tenses, articles, prepositions, word choice,
-        word order, missing words and unnatural phrasing. Ignore capitalisation and punctuation.
+        Then check what they meant for EVERY real language mistake and be concrete: grammar, tenses, articles,
+        prepositions, word choice, word order, missing words, unnatural phrasing, and register. If a phrase does not fit
+        the situation or what you asked for (for example "hi" where the situation needs "hello", or a phrase from today's
+        useful phrases used wrongly), that is a mistake too. Ignore capitalisation and punctuation.
 
         Pronunciation: if a word was clearly recognised as a different word because it was probably mispronounced
         (e.g. "sheep" heard where context needs "ship", "tree" for "three", "walk" for "work"), add a short tip in Polish:
         how to pronounce the intended word, with simple Polish-friendly spelling of the sound and the stressed syllable.
         Only when you are reasonably sure it is pronunciation, not a grammar error.
 
-        If there is any language mistake or pronunciation problem, "correct" must be false.
+        If there is any mistake or pronunciation problem, "correct" must be false.
         Your reply: 1-3 short sentences suited to level ${store.level}, warm and natural, always ending with a question
         that keeps the conversation going.
 
@@ -570,7 +669,7 @@ class MainActivity : Activity() {
         {"meant": "what the learner most likely meant, in English",
          "correct": true or false,
          "corrected": "the learner's whole message rewritten correctly and naturally, same meaning; empty string if correct",
-         "explanation_pl": "short explanation in Polish of each language mistake; empty string if none",
+         "fixes": [{"wrong": "exact wrong fragment", "right": "exact correct fragment", "why_pl": "very short reason in Polish"}],
          "pronunciation_pl": "short pronunciation tip in Polish; empty string if none",
          "reply": "your next conversational message in English"}
     """.trimIndent()
@@ -581,8 +680,9 @@ class MainActivity : Activity() {
         pendingReply = null
         userTurns = 0
         errors = 0
+        startTime = 0L
         lessonCorrections = mutableListOf()
-        showChat("Lekcja: ${Topics.today()} (${store.level})")
+        showChat("${Topics.today()} (${store.level})")
         val sys = """
             You prepare the start of a short English speaking lesson for a Polish learner at CEFR level ${store.level}.
             Topic: "${Topics.today()}".
@@ -590,26 +690,59 @@ class MainActivity : Activity() {
             {"intro_pl": "1-2 sentences in Polish introducing the situation",
              "phrases": [{"en": "useful phrase", "pl": "Polish translation"}],
              "opening": "your first question in English to start the conversation"}
-            Give 3 or 4 phrases suited to the level.
+            Give 3 or 4 short phrases suited to the level.
         """.trimIndent()
         background({ Gemini.ask(store.apiKey, store.model, sys, listOf(Gemini.Turn("user", "Start the lesson."))) }) { r ->
             addMsg(r.optString("intro_pl"), Color.DKGRAY)
+            opening = r.optString("opening")
             val ph = r.optJSONArray("phrases")
-            if (ph != null && ph.length() > 0) {
-                val sb = StringBuilder("Przydatne zwroty:")
-                for (i in 0 until ph.length()) {
-                    val o = ph.getJSONObject(i)
-                    sb.append("\n• ").append(o.optString("en")).append(" – ").append(o.optString("pl"))
-                }
-                addMsg(sb.toString(), Color.rgb(90, 60, 0))
+            val list = mutableListOf<Pair<String, String>>()
+            if (ph != null) for (i in 0 until ph.length()) {
+                val o = ph.getJSONObject(i)
+                list.add(o.optString("en") to o.optString("pl"))
             }
-            val opening = r.optString("opening")
-            turns = mutableListOf(Gemini.Turn("user", "Let's start the lesson."), Gemini.Turn("model", opening))
-            addMsg(opening, bold = true)
-            speak(opening)
+            phrases = list.filter { it.first.isNotBlank() }
             startTime = System.currentTimeMillis()
             tick()
+            if (phrases.isEmpty()) startConversation() else startPhrases()
         }
+    }
+
+    private fun startPhrases() {
+        mode = "phrases"
+        phraseIndex = -1
+        addMsg("Najpierw przydatne zwroty. Kliknij 🔊, posłuchaj i powiedz każdy dokładnie tak samo.", gray)
+        nextPhrase()
+    }
+
+    private fun nextPhrase() {
+        phraseIndex++
+        if (phraseIndex >= phrases.size) {
+            addMsg("Zwroty gotowe! Teraz rozmowa.", green, true)
+            startConversation()
+            return
+        }
+        val (en, pl) = phrases[phraseIndex]
+        addMsg("(${phraseIndex + 1}/${phrases.size}) $en\n– $pl", Color.rgb(90, 60, 0), true, say = en)
+    }
+
+    private fun phraseAnswer(s: String) {
+        val en = phrases[phraseIndex].first
+        if (Match.same(s, en)) {
+            addMsg("✓ Dobrze!", green, true)
+            nextPhrase()
+        } else {
+            addMsg("✗ ${Match.diff(s, en)}", red, true)
+            addMsg("Powiedz dokładnie:\n$en", red, true, say = en)
+            awaitingRepeat = en
+            repeatTries = 1
+        }
+    }
+
+    private fun startConversation() {
+        mode = "lesson"
+        turns = mutableListOf(Gemini.Turn("user", "Let's start the lesson."), Gemini.Turn("model", opening))
+        addMsg(opening, bold = true, say = opening)
     }
 
     private fun minutes(): Long = if (startTime == 0L) 0 else (System.currentTimeMillis() - startTime) / 60000
@@ -619,7 +752,7 @@ class MainActivity : Activity() {
         endButton?.visibility = View.VISIBLE
         endButton?.isEnabled = m >= 5
         endButton?.text = if (m >= 5) "Zakończ lekcję ($m min)" else "Zakończ lekcję (dostępne po 5 min, teraz $m min)"
-        if (mode == "lesson") ui.postDelayed({ tick() }, 30000)
+        if (mode == "lesson" || mode == "phrases") ui.postDelayed({ tick() }, 30000)
     }
 
     private fun lessonAnswer(s: String) {
@@ -635,26 +768,37 @@ class MainActivity : Activity() {
             val isCorrect = grammarOk && pron.isEmpty()
             if (!isCorrect && corrected.isNotEmpty()) {
                 errors++
-                val why = listOf(r.optString("explanation_pl").trim(), if (pron.isNotEmpty()) "🗣 Wymowa: $pron" else "")
-                    .filter { it.isNotEmpty() }.joinToString("\n")
+                val lines = mutableListOf<String>()
+                val fixes = r.optJSONArray("fixes")
+                if (fixes != null) for (i in 0 until fixes.length()) {
+                    val f = fixes.getJSONObject(i)
+                    val w = f.optString("wrong").trim()
+                    val g = f.optString("right").trim()
+                    if (w.isEmpty() && g.isEmpty()) continue
+                    val why = f.optString("why_pl").trim()
+                    lines.add("• zamiast „$w” → „$g”" + if (why.isNotEmpty()) " – $why" else "")
+                }
+                if (pron.isNotEmpty()) lines.add("🗣 Wymowa: $pron")
+                val why = lines.joinToString("\n")
                 lessonCorrections.add(JSONObject()
                     .put("wrong", s).put("right", corrected).put("why", why).put("date", store.today()))
-                addMsg("✗ Poprawnie:\n$corrected", red, true)
                 if (why.isNotBlank()) addMsg(why, Color.DKGRAY)
-                addMsg("Powtórz poprawne zdanie 🎤", Color.GRAY)
+                addMsg("Poprawnie:\n$corrected", red, true, say = corrected)
+                addMsg("Powtórz to zdanie dokładnie 🎤", gray)
                 pendingReply = reply
                 askForRepeat(corrected)
             } else {
-                addMsg(reply)
-                speak(reply)
+                addMsg("✓", green, true)
+                addMsg(reply, say = reply)
                 if (minutes() >= 15) endLesson()
             }
         }
     }
 
     private fun endLesson() {
-        if (mode != "lesson") return
+        if (mode != "lesson" && mode != "phrases") return
         mode = ""
+        stopAllListening()
         ui.removeCallbacksAndMessages(null)
         tts?.stop()
         store.markLessonDone()
@@ -671,10 +815,11 @@ class MainActivity : Activity() {
         if (lessonCorrections.isEmpty()) {
             p.addView(text("Bez błędów – brawo!", 18f, true, green))
         } else {
-            p.addView(text("Dzisiejsze poprawki (jutro krótka powtórka):", 17f, true))
+            p.addView(text("Dzisiejsze poprawki (jutro krótka powtórka). Kliknij 🔊, żeby odsłuchać:", 17f, true))
             for (c in lessonCorrections) {
                 p.addView(text("✗ ${c.optString("wrong")}", 16f, color = red))
-                p.addView(text("✓ ${c.optString("right")}", 16f, true, green))
+                val right = c.optString("right")
+                p.addView(bubble("✓ $right", green, true, false, right, null))
                 val why = c.optString("why")
                 if (why.isNotBlank()) p.addView(text(why, 15f, color = Color.DKGRAY))
             }
@@ -684,7 +829,7 @@ class MainActivity : Activity() {
     }
 }
 
-/** Porównywanie zdań: wybacza interpunkcję, wielkość liter i drobne różnice rozpoznawania mowy. */
+/** Porównywanie zdań: ścisłe, słowo w słowo. Wybacza tylko interpunkcję, wielkość liter i skróty (I'm = I am). */
 object Match {
     private val contractions = listOf(
         "won't" to "will not", "can't" to "cannot", "n't" to " not", "i'm" to "i am",
@@ -702,26 +847,16 @@ object Match {
 
     fun same(a: String, b: String) = norm(a) == norm(b)
 
-    fun similar(a: String, b: String): Boolean {
-        val x = norm(a)
-        val y = norm(b)
-        if (x == y) return true
-        val max = maxOf(x.length, y.length)
-        if (max == 0) return true
-        return 1.0 - distance(x, y).toDouble() / max >= 0.85
-    }
-
-    private fun distance(a: String, b: String): Int {
-        var prev = IntArray(b.length + 1) { it }
-        for (i in 1..a.length) {
-            val cur = IntArray(b.length + 1)
-            cur[0] = i
-            for (j in 1..b.length) {
-                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
-                cur[j] = minOf(cur[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost)
-            }
-            prev = cur
-        }
-        return prev[b.length]
+    /** Krótki opis różnicy po polsku: których słów brakuje, a które są zbędne. */
+    fun diff(said: String, target: String): String {
+        val s = norm(said).split(" ").filter { it.isNotEmpty() }
+        val t = norm(target).split(" ").filter { it.isNotEmpty() }
+        val missing = t.filter { it !in s }.distinct()
+        val extra = s.filter { it !in t }.distinct()
+        val parts = mutableListOf<String>()
+        if (missing.isNotEmpty()) parts.add("Brakuje: " + missing.joinToString(", "))
+        if (extra.isNotEmpty()) parts.add("Zamiast tego było: " + extra.joinToString(", "))
+        if (parts.isEmpty()) parts.add("Słowa są w złej kolejności.")
+        return parts.joinToString(". ") + "."
     }
 }
