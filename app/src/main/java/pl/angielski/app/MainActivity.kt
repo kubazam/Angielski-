@@ -2,7 +2,7 @@ package pl.angielski.app
 
 import android.Manifest
 import android.app.Activity
-import android.content.ActivityNotFoundException
+import android.content.pm.PackageManager
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -10,7 +10,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.text.InputType
 import android.view.Gravity
@@ -53,6 +55,7 @@ class MainActivity : Activity() {
     private var input: EditText? = null
     private var status: TextView? = null
     private var endButton: Button? = null
+    private var micButton: Button? = null
 
     private val accent = Color.rgb(37, 99, 235)
     private val red = Color.rgb(220, 38, 38)
@@ -74,6 +77,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         tts?.shutdown()
+        recognizer?.destroy()
         ui.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
@@ -153,6 +157,8 @@ class MainActivity : Activity() {
     // ================= ekran główny =================
 
     private fun showHome() {
+        listening = false
+        try { recognizer?.cancel() } catch (e: Exception) { }
         onHome = true
         mode = ""
         ui.removeCallbacksAndMessages(null)
@@ -238,11 +244,13 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         row.addView(input)
-        row.addView(Button(this).apply {
+        micButton = Button(this).apply {
             text = "🎤"
             textSize = 20f
+            isAllCaps = false
             setOnClickListener { listen() }
-        })
+        }
+        row.addView(micButton)
         row.addView(Button(this).apply {
             text = "➤"
             textSize = 20f
@@ -266,32 +274,117 @@ class MainActivity : Activity() {
         scroll?.post { scroll?.fullScroll(View.FOCUS_DOWN) }
     }
 
+    // ---- słuchanie: długie, z przerwami, aż powiesz „OK” albo klikniesz Gotowe ----
+    private var recognizer: SpeechRecognizer? = null
+    private var listening = false
+    private var sendWhenStopped = false
+    private var heard = ""
+
     private fun listen() {
         if (busy) return
+        if (listening) { finishListening(); return }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 7)
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            toast("Brak rozpoznawania mowy. Zainstaluj aplikację Google.")
+            return
+        }
+        tts?.stop()
+        heard = input?.text?.toString()?.trim() ?: ""
+        listening = true
+        sendWhenStopped = false
+        micButton?.text = "⏹ Gotowe"
+        status?.text = "Słucham… mów spokojnie. Na koniec powiedz „OK” albo kliknij Gotowe."
+        if (recognizer == null) {
+            recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply { setRecognitionListener(listener) }
+        }
+        startRecognizer()
+    }
+
+    private fun startRecognizer() {
         val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
-            .putExtra(RecognizerIntent.EXTRA_PROMPT, "Mów po angielsku")
-        try {
-            tts?.stop()
-            @Suppress("DEPRECATION")
-            startActivityForResult(i, 10)
-        } catch (e: ActivityNotFoundException) {
-            toast("Brak rozpoznawania mowy. Zainstaluj aplikację Google.")
+            .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 6000L)
+            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 6000L)
+            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 15000L)
+        try { recognizer?.startListening(i) } catch (e: Exception) { stopListeningUi() }
+    }
+
+    /** Klik „Gotowe”: kończy słuchanie i wysyła to, co usłyszano. */
+    private fun finishListening() {
+        sendWhenStopped = true
+        listening = false
+        try { recognizer?.stopListening() } catch (e: Exception) { }
+        ui.postDelayed({ if (sendWhenStopped) deliverHeard() }, 1500)
+    }
+
+    private fun deliverHeard() {
+        sendWhenStopped = false
+        stopListeningUi()
+        input?.setText(heard.trim())
+        heard = ""
+        sendInput()
+    }
+
+    private fun stopListeningUi() {
+        listening = false
+        micButton?.text = "🎤"
+        if (!busy) status?.text = ""
+    }
+
+    private fun endsWithOk(t: String): Pair<Boolean, String> {
+        val m = Regex("(?i)^(.*?)[\\s,.]*\\b(ok|okay|o\\.k\\.)[\\s.!]*$").find(t.trim())
+        return if (m != null) Pair(true, m.groupValues[1].trim()) else Pair(false, t)
+    }
+
+    private val listener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {}
+        override fun onBeginningOfSpeech() {}
+        override fun onRmsChanged(rmsdB: Float) {}
+        override fun onBufferReceived(buffer: ByteArray?) {}
+        override fun onEndOfSpeech() {}
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            val part = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: return
+            input?.setText((heard + " " + part).trim())
+        }
+
+        override fun onResults(results: Bundle?) {
+            val best = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+            val (ok, rest) = endsWithOk(best)
+            heard = (heard + " " + rest).trim()
+            input?.setText(heard)
+            when {
+                ok || sendWhenStopped -> deliverHeard()
+                listening -> startRecognizer()   // przerwa w mówieniu – słuchamy dalej
+                else -> stopListeningUi()
+            }
+        }
+
+        override fun onError(error: Int) {
+            when {
+                sendWhenStopped -> deliverHeard()
+                listening && (error == SpeechRecognizer.ERROR_NO_MATCH ||
+                    error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
+                    error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) ->
+                    ui.postDelayed({ if (listening) startRecognizer() }, 300)
+                else -> {
+                    stopListeningUi()
+                    if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) toast("Zezwól aplikacji na mikrofon.")
+                }
+            }
         }
     }
 
-    @Deprecated("Deprecated in Java")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        @Suppress("DEPRECATION")
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 10 && resultCode == RESULT_OK) {
-            val said = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
-            if (!said.isNullOrBlank()) {
-                input?.setText(said)
-                sendInput()
-            }
-        }
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 7 && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) listen()
     }
 
     private fun sendInput() {
@@ -454,16 +547,31 @@ class MainActivity : Activity() {
     }
 
     private fun lessonSystem(): String = """
-        You are a friendly English conversation tutor for a Polish learner at CEFR level ${store.level}.
+        You are a patient, friendly English conversation tutor for a Polish learner at CEFR level ${store.level}.
         Today's topic: "${Topics.today()}". Keep the conversation natural, practical and everyday.
-        Your reply: 1-3 short sentences suited to level ${store.level}, always ending with a question that keeps the conversation going.
-        Check EVERY learner message for ANY mistake: grammar, tenses, articles, prepositions, word choice, word order,
-        spelling, missing words and unnatural phrasing. Ignore only capitalisation and final punctuation (the learner may use speech input).
-        If there is any mistake, "correct" must be false.
+
+        The learner SPEAKS and their words come from speech recognition, so the text may contain recognition errors:
+        wrong homophones, odd or missing words, no punctuation, words split or joined. Before answering, think carefully
+        about what the learner most likely MEANT, using the whole conversation as context, and respond to that meaning.
+
+        Then check what they meant for EVERY real language mistake: grammar, tenses, articles, prepositions, word choice,
+        word order, missing words and unnatural phrasing. Ignore capitalisation and punctuation.
+
+        Pronunciation: if a word was clearly recognised as a different word because it was probably mispronounced
+        (e.g. "sheep" heard where context needs "ship", "tree" for "three", "walk" for "work"), add a short tip in Polish:
+        how to pronounce the intended word, with simple Polish-friendly spelling of the sound and the stressed syllable.
+        Only when you are reasonably sure it is pronunciation, not a grammar error.
+
+        If there is any language mistake or pronunciation problem, "correct" must be false.
+        Your reply: 1-3 short sentences suited to level ${store.level}, warm and natural, always ending with a question
+        that keeps the conversation going.
+
         Respond ONLY with JSON:
-        {"correct": true or false,
+        {"meant": "what the learner most likely meant, in English",
+         "correct": true or false,
          "corrected": "the learner's whole message rewritten correctly and naturally, same meaning; empty string if correct",
-         "explanation_pl": "short explanation in Polish of each mistake; empty string if correct",
+         "explanation_pl": "short explanation in Polish of each language mistake; empty string if none",
+         "pronunciation_pl": "short pronunciation tip in Polish; empty string if none",
          "reply": "your next conversational message in English"}
     """.trimIndent()
 
@@ -520,11 +628,15 @@ class MainActivity : Activity() {
         background({ Gemini.ask(store.apiKey, store.model, lessonSystem(), turns) }) { r ->
             val reply = r.optString("reply")
             turns.add(Gemini.Turn("model", reply))
-            val corrected = r.optString("corrected").trim()
-            val isCorrect = r.optBoolean("correct", true) || corrected.isEmpty() || Match.same(s, corrected)
-            if (!isCorrect) {
+            val pron = r.optString("pronunciation_pl").trim()
+            var corrected = r.optString("corrected").trim()
+            if (corrected.isEmpty() && pron.isNotEmpty()) corrected = r.optString("meant").trim()
+            val grammarOk = r.optBoolean("correct", true) || corrected.isEmpty() || Match.same(s, corrected)
+            val isCorrect = grammarOk && pron.isEmpty()
+            if (!isCorrect && corrected.isNotEmpty()) {
                 errors++
-                val why = r.optString("explanation_pl")
+                val why = listOf(r.optString("explanation_pl").trim(), if (pron.isNotEmpty()) "🗣 Wymowa: $pron" else "")
+                    .filter { it.isNotEmpty() }.joinToString("\n")
                 lessonCorrections.add(JSONObject()
                     .put("wrong", s).put("right", corrected).put("why", why).put("date", store.today()))
                 addMsg("✗ Poprawnie:\n$corrected", red, true)

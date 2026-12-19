@@ -23,6 +23,12 @@ jobs:
         with:
           gradle-version: "8.9"
 
+      - name: Stały klucz z pamięci podręcznej
+        uses: actions/cache@v4
+        with:
+          path: app/release.keystore
+          key: angielski-keystore-v1
+
       - name: Klucz do podpisu aplikacji
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
@@ -30,11 +36,10 @@ jobs:
         run: |
           if [ -n "$KEYSTORE_B64" ]; then
             echo "$KEYSTORE_B64" | base64 -d > app/release.keystore
-          else
-            echo "Brak stałego klucza w Secrets - używam tymczasowego."
+          elif [ ! -f app/release.keystore ]; then
+            echo "Brak klucza - tworzę nowy i zapamiętuję go w cache."
             keytool -genkeypair -keystore app/release.keystore -storepass temp1234 -keypass temp1234 \
               -alias app -keyalg RSA -keysize 2048 -validity 20000 -dname "CN=Angielski"
-            echo "KEYSTORE_PASSWORD=temp1234" >> "$GITHUB_ENV"
           fi
 
       - name: Budowanie pliku APK

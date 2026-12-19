@@ -10,20 +10,37 @@ object Gemini {
 
     class Turn(val role: String, val text: String) // role: "user" albo "model"
 
+    private var thinkingSupported = true
+
     fun ask(apiKey: String, model: String, system: String, turns: List<Turn>): JSONObject {
+        if (thinkingSupported) {
+            try {
+                return call(apiKey, model, system, turns, true)
+            } catch (e: BadRequest) {
+                thinkingSupported = false   // model nie zna tego ustawienia – próbujemy bez niego
+            }
+        }
+        return call(apiKey, model, system, turns, false)
+    }
+
+    private class BadRequest(msg: String) : RuntimeException(msg)
+
+    private fun call(apiKey: String, model: String, system: String, turns: List<Turn>, thinking: Boolean): JSONObject {
         val contents = JSONArray()
         for (t in turns) {
             contents.put(JSONObject()
                 .put("role", t.role)
                 .put("parts", JSONArray().put(JSONObject().put("text", t.text))))
         }
+        val gen = JSONObject()
+            .put("responseMimeType", "application/json")
+            .put("temperature", 0.7)
+        if (thinking) gen.put("thinkingConfig", JSONObject().put("thinkingLevel", "medium"))
         val body = JSONObject()
             .put("systemInstruction", JSONObject()
                 .put("parts", JSONArray().put(JSONObject().put("text", system))))
             .put("contents", contents)
-            .put("generationConfig", JSONObject()
-                .put("responseMimeType", "application/json")
-                .put("temperature", 0.7))
+            .put("generationConfig", gen)
 
         val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
         val c = url.openConnection() as HttpURLConnection
@@ -44,6 +61,7 @@ object Gemini {
             val msg = try {
                 JSONObject(resp).getJSONObject("error").optString("message", resp)
             } catch (e: Exception) { resp }
+            if (code == 400 && thinking) throw BadRequest(msg)
             throw RuntimeException("Błąd Gemini ($code): $msg")
         }
 
